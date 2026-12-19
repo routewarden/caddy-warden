@@ -1975,6 +1975,144 @@ func TestRouteWarden_AllowAndBlockPatterns_Comprehensive(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("Catch-all blockPatterns with explicit allowPatterns alternation", func(t *testing.T) {
+		rwCatch := &caddywarden.RouteWarden{
+			Enabled:                    true,
+			EnableDefaultPatterns:      false,
+			EnableDefaultAllowPatterns: false,
+			AllowPatterns:              []string{`(?i)^/(favicon\.ico|manifest\.json)$`},
+			BlockPatterns:              []string{`(?i)^/.*$`},
+			Methods:                    []string{"GET"},
+		}
+		ctx, _ := caddy.NewContext(caddy.Context{Context: context.Background()})
+		if err := rwCatch.Provision(ctx); err != nil {
+			t.Fatalf("Provision failed: %v", err)
+		}
+
+		for _, p := range []string{"/favicon.ico", "/manifest.json", "/FAVICON.ICO"} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rec := httptest.NewRecorder()
+			if err := rwCatch.ServeHTTP(rec, req, downstream); err != nil {
+				t.Fatalf("ServeHTTP failed: %v", err)
+			}
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected %s to be allowed over catch-all blockPatterns, got %d", p, rec.Code)
+			}
+		}
+
+		reqBlocked := httptest.NewRequest(http.MethodGet, "/index.html", nil)
+		recBlocked := httptest.NewRecorder()
+		if err := rwCatch.ServeHTTP(recBlocked, reqBlocked, downstream); err != nil {
+			t.Fatalf("ServeHTTP failed: %v", err)
+		}
+		if recBlocked.Code != http.StatusForbidden {
+			t.Errorf("expected /index.html to be blocked by catch-all blockPatterns, got %d", recBlocked.Code)
+		}
+	})
+
+	t.Run("Caddyfile double-escaped dots in allow_patterns over catch-all block_patterns", func(t *testing.T) {
+		input := `routewarden {
+			enable_default_patterns false
+			enable_default_allow_patterns false
+			methods GET
+			allow_patterns "(?i)^/(favicon\\.ico|manifest\\.json)$"
+			block_patterns "(?i)^/.*$"
+		}`
+		var rwCatch caddywarden.RouteWarden
+		d := caddyfile.NewTestDispenser(input)
+		if err := rwCatch.UnmarshalCaddyfile(d); err != nil {
+			t.Fatalf("UnmarshalCaddyfile failed: %v", err)
+		}
+		ctx, _ := caddy.NewContext(caddy.Context{Context: context.Background()})
+		if err := rwCatch.Provision(ctx); err != nil {
+			t.Fatalf("Provision failed: %v", err)
+		}
+
+		for _, p := range []string{"/favicon.ico", "/manifest.json", "/FAVICON.ICO", "/favicon.ico?v=1"} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rec := httptest.NewRecorder()
+			if err := rwCatch.ServeHTTP(rec, req, downstream); err != nil {
+				t.Fatalf("ServeHTTP failed for %s: %v", p, err)
+			}
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected %s to be allowed with Caddyfile double-escaped allow_patterns, got %d", p, rec.Code)
+			}
+		}
+
+		for _, p := range []string{"/index.html", "/faviconXico", "/favicon.ico/extra", "/sub/favicon.ico"} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rec := httptest.NewRecorder()
+			if err := rwCatch.ServeHTTP(rec, req, downstream); err != nil {
+				t.Fatalf("ServeHTTP failed for %s: %v", p, err)
+			}
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("expected %s to be blocked by catch-all block_patterns, got %d", p, rec.Code)
+			}
+		}
+	})
+
+	t.Run("Double-escaped dot normalization edge cases and block_patterns untouched", func(t *testing.T) {
+		rwEdge := &caddywarden.RouteWarden{
+			Enabled:                    true,
+			EnableDefaultPatterns:      false,
+			EnableDefaultAllowPatterns: false,
+			Methods:                    []string{"GET"},
+			AllowPatterns: []string{
+				`(?i)^/a\\\.b$`,   // 3 backslashes + dot: literal \ followed by literal .
+				`(?i)^/c\\\\.d$`,  // 4 backslashes + dot: literal \\ followed by any char
+				`(?i)^/e[\\.]f$`,  // char class containing \ and .
+			},
+			BlockPatterns: []string{
+				`(?i)^/favicon\\.ico$`, // must NOT be normalized in block_patterns
+			},
+		}
+		ctx, _ := caddy.NewContext(caddy.Context{Context: context.Background()})
+		if err := rwEdge.Provision(ctx); err != nil {
+			t.Fatalf("Provision failed: %v", err)
+		}
+
+		// /favicon.ico must NOT be blocked by unnormalized block_patterns `\\.`
+		reqFav := httptest.NewRequest(http.MethodGet, "/favicon.ico", nil)
+		recFav := httptest.NewRecorder()
+		if err := rwEdge.ServeHTTP(recFav, reqFav, downstream); err != nil {
+			t.Fatalf("ServeHTTP failed: %v", err)
+		}
+		if recFav.Code != http.StatusOK {
+			t.Errorf("expected /favicon.ico to remain allowed when block_patterns has literal \\\\., got %d", recFav.Code)
+		}
+
+		// Verify edge allow patterns were not altered by pairing with catch-all block.
+		rwEdge.BlockPatterns = []string{`(?i)^/.*$`}
+		if err := rwEdge.Provision(ctx); err != nil {
+			t.Fatalf("Provision failed: %v", err)
+		}
+
+		edgeCases := []struct {
+			path       string
+			expectCode int
+		}{
+			{`/a\.b`, http.StatusOK},
+			{`/a.b`, http.StatusForbidden},
+			{`/c\\Xd`, http.StatusOK},
+			{`/c\.d`, http.StatusForbidden},
+			{`/e\f`, http.StatusOK},
+			{`/e.f`, http.StatusOK},
+			{`/eXf`, http.StatusForbidden},
+		}
+		for _, tc := range edgeCases {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.URL.Path = tc.path
+			req.RequestURI = tc.path
+			rec := httptest.NewRecorder()
+			if err := rwEdge.ServeHTTP(rec, req, downstream); err != nil {
+				t.Fatalf("ServeHTTP failed for %q: %v", tc.path, err)
+			}
+			if rec.Code != tc.expectCode {
+				t.Errorf("edge path %q: expected status %d, got %d", tc.path, tc.expectCode, rec.Code)
+			}
+		}
+	})
 }
 
 func TestRouteWarden_HttpNoBodyPreserved(t *testing.T) {
